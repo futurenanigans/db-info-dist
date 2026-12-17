@@ -270,7 +270,7 @@ pos	name	type	nullable	source
 
 ### `query "<SELECT ...>"`
 
-One read-only `SELECT`, for questions no command above answers. See [Denied queries](#denied-queries) for what is refused.
+One read-only `SELECT`, for questions no command above answers. See [Denied queries](#denied-queries) and [Code a read can reach](#code-a-read-can-reach) for what is refused.
 
 ```
 $ db-info query "SELECT Region, COUNT(*) AS Customers FROM dbo.Customer GROUP BY Region ORDER BY Customers DESC"
@@ -304,6 +304,7 @@ No object 'Ordr' in this database. Try: find %Ordr%
 | `--grep TEXT` | `object` only: numbered lines containing TEXT |
 | `--type K[,K]` | `find` only: restrict to these kinds of object |
 | `--out FILE` | write the whole result to FILE as tab-separated text and print a 5-row preview |
+| `--allow-external-code` | `sample`, `values`, `query` only: skip the check described under [Code a read can reach](#code-a-read-can-reach) |
 
 `--format grid` aligns the columns for reading:
 
@@ -379,7 +380,61 @@ DELETE FROM dbo.Customer
 (1 row)
 ```
 
-The guard covers the query text only. Selecting from a view still runs the functions the view calls, and a CLR function can act outside the database where the rollback cannot reach, so a login limited to `db_datareader` is the only control the server enforces.
+## Code a read can reach
+
+Reading a view runs the functions it calls, and the rolled-back transaction cannot undo what CLR code, an extended stored procedure or a remote query does. So before `sample`, `values` or `query` reads anything, db-info follows what the objects being read reach (views, functions, computed columns, local synonyms and schema-bound security policies) and parses the body of every view and function on the way. It refuses with exit 2 when it finds:
+
+- CLR code.
+- `EXEC` inside a function, which can only call an extended stored procedure such as `xp_cmdshell`. SQL Server records no dependency for an unqualified call, so the body is parsed.
+- `OPENQUERY`, `OPENROWSET` or `OPENDATASOURCE` in a view or function.
+- A reference to another database or server, which the check cannot follow.
+- A security policy without `SCHEMABINDING`, whose predicate functions are not recorded.
+- A view, function or computed column whose definition the login cannot read: encrypted, or the login lacks `VIEW DEFINITION`.
+
+For these examples the sample database also has views over functions that call `xp_cmdshell` or read a table in another database:
+
+```
+$ db-info sample vShellU
+Refused: reading dbo.vShellU may run code whose effects the rolled-back transaction cannot undo:
+  dbo.fnShellU runs EXEC, which in a function can only call an extended stored procedure
+Rerun with --allow-external-code only if the user approves running it.
+```
+
+```
+$ db-info values vPriced PriceEur
+Refused: reading dbo.vPriced may run code whose effects the rolled-back transaction cannot undo:
+  dbo.fnRate reads Other.dbo.Rate, outside this database, where the check cannot follow it
+Rerun with --allow-external-code only if the user approves running it.
+```
+
+```
+$ db-info query "SELECT * FROM dbo.vShellQ"
+Refused: running the query may run code whose effects the rolled-back transaction cannot undo:
+  dbo.fnShellQ runs EXEC, which in a function can only call an extended stored procedure
+  dbo.fnShellQ reads master.dbo.xp_cmdshell, outside this database, where the check cannot follow it
+Rerun with --allow-external-code only if the user approves running it.
+```
+
+A login without `VIEW DEFINITION` cannot see inside even a harmless view, so the check refuses it:
+
+```
+$ db-info sample vCustomerOrderTotals
+Refused: reading dbo.vCustomerOrderTotals may run code whose effects the rolled-back transaction cannot undo:
+  dbo.vCustomerOrderTotals has no readable definition (encrypted, or the login lacks VIEW DEFINITION), so what it runs cannot be checked
+Rerun with --allow-external-code only if the user approves running it.
+```
+
+`--allow-external-code` skips the check. The `db-info` skill tells Claude to show you the findings and pass the flag only after you agree:
+
+```
+$ db-info sample vCustomerOrderTotals --max 1 --allow-external-code
+-- dbo.vCustomerOrderTotals, first rows in no guaranteed order
+CustomerId	Email	Orders	Spent
+1	ada@example.com	2	40.25
+(rows 1-1 shown; more exist. Continue with --offset 1)
+```
+
+The check sees only what the catalog records and the login can read, so a login limited to `db_datareader` plus `VIEW DEFINITION` remains the only control the server enforces.
 
 ## Verifying a download
 
